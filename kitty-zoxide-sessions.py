@@ -1,4 +1,4 @@
-#!/usr/bin/env python3   
+#!/usr/bin/env python3
 from __future__ import annotations
 
 import argparse
@@ -12,10 +12,9 @@ import sys
 from dataclasses import dataclass
 from pathlib import Path
 
-
 LOGGER = logging.getLogger("kitty-zoxide-sessions")
-SESSION_ENTRY="session"
-PATH_ENTRY="path"
+ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;]*m")
+
 
 def close_launcher_window(window_id: str | None) -> None:
     if not window_id:
@@ -49,9 +48,6 @@ def emit(message: str, *, stderr: bool = False) -> None:
         LOGGER.info(message)
 
 
-ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;]*m")
-
-
 def strip_ansi(text: str) -> str:
     return ANSI_ESCAPE_RE.sub("", text)
 
@@ -67,11 +63,25 @@ def resolve_session_dir() -> Path:
     return base_dir / "kitty-sessions"
 
 
-def select_item(candidates: str, prompt: str, *, ansi: bool) -> tuple[str, int]:
+def resolve_templates_dir() -> Path:
+    config_home = os.environ.get("XDG_CONFIG_HOME")
+    base_dir = Path(config_home) if config_home else Path.home() / ".config"
+    return base_dir / "kitty" / "templates"
+
+
+def select_item(
+    candidates: str,
+    prompt: str,
+    *,
+    ansi: bool,
+    extra_args: list[str] | None = None,
+) -> tuple[str, int]:
     try:
         fzf_command = ["fzf", "--reverse", "--no-sort", "--prompt", prompt]
         if ansi:
             fzf_command.insert(1, "--ansi")
+        if extra_args:
+            fzf_command.extend(extra_args)
         proc = subprocess.run(
             fzf_command,
             input=candidates,
@@ -91,40 +101,86 @@ def select_item(candidates: str, prompt: str, *, ansi: bool) -> tuple[str, int]:
 def list_session_files(session_dir: Path) -> list[Path]:
     if not session_dir.exists():
         return []
-
     return sorted(session_dir.glob("*.kitty-session"))
+
+
+def discover_templates(templates_dir: Path) -> list[Path]:
+    templates: list[Path] = []
+    seen_stems: set[str] = set()
+
+    if templates_dir.is_dir():
+        for path in sorted(templates_dir.glob("*.kitty-session")):
+            templates.append(path)
+            seen_stems.add(path.stem)
+
+    default_template = Path(__file__).resolve().with_name("default.kitty-session")
+    if default_template.is_file() and default_template.stem not in seen_stems:
+        templates.append(default_template)
+
+    return templates
+
+
+def launch_kitty_session(session_file: Path) -> int:
+    try:
+        result = subprocess.run(
+            ["kitten", "@", "action", "goto_session", str(session_file)],
+            check=False,
+        )
+    except FileNotFoundError:
+        emit("kitty-zoxide-sessions: kitten command not found", stderr=True)
+        return 1
+
+    return result.returncode
 
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="kitty-zoxide-sessions",
-        description="Launch a kitty session from zoxide entries.",
+        description="Manage and launch kitty sessions from zoxide entries.",
         epilog=(
             "For more information about kitty sessions visit: "
             "https://sw.kovidgoyal.net/kitty/sessions/"
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
-    parser.add_argument("-d", "--debug", action="store_true", help="Enable debug logging")
-    parser.add_argument("-e", "--edit", action="store_true", help="Edit session file")
-    parser.add_argument("-D", "--delete", action="store_true", help="Delete a session file")
-    parser.add_argument("--delete-all", action="store_true", help="Delete all session files")
-    parser.add_argument("--ansi", action="store_true", help="Enable ANSI formatting in fzf")
+    parser.add_argument(
+        "-d", "--debug", action="store_true", help="Enable debug logging"
+    )
+    parser.add_argument(
+        "-n",
+        "--new",
+        action="store_true",
+        help="Create a new session from zoxide folders",
+    )
+    parser.add_argument(
+        "-e", "--edit", action="store_true", help="Edit a saved session file"
+    )
+    parser.add_argument(
+        "-D", "--delete", action="store_true", help="Delete a saved session file"
+    )
+    parser.add_argument(
+        "--delete-all", action="store_true", help="Delete all saved session files"
+    )
+    parser.add_argument(
+        "--ansi", action="store_true", help="Enable ANSI formatting in fzf"
+    )
     parser.add_argument(
         "-c",
         "--auto-close",
         action="store_true",
-        help="Close window on selection",
+        help="Close launcher window on exit",
     )
     parser.add_argument(
         "-t",
         "--template",
-        help="Path to a custom kitty session template",
+        help="Skip template picker and use a specific kitty session template",
     )
     return parser
 
 
-def parse_args(parser: argparse.ArgumentParser, argv: list[str]) -> argparse.Namespace | int:
+def parse_args(
+    parser: argparse.ArgumentParser, argv: list[str]
+) -> argparse.Namespace | int:
     try:
         return parser.parse_args(argv[1:])
     except SystemExit:
@@ -134,6 +190,7 @@ def parse_args(parser: argparse.ArgumentParser, argv: list[str]) -> argparse.Nam
 @dataclass(frozen=True)
 class AppContext:
     session_dir: Path
+    templates_dir: Path
     parser: argparse.ArgumentParser
     debug: bool
     ansi: bool
@@ -156,17 +213,13 @@ class DeleteAllSessions(Operation):
             response = input("Type 'yes' to continue: ").strip().lower()
         except EOFError:
             return False
-
         return response == "yes"
-
 
     def run(self) -> int:
         session_files = list_session_files(self.context.session_dir)
         if not session_files:
             emit("kitty-zoxide-sessions: no session files to delete", stderr=True)
             return 1
-
-
 
         if not self.confirm_delete_all():
             emit("Delete all cancelled", stderr=True)
@@ -186,34 +239,83 @@ class DeleteAllSessions(Operation):
         if failed:
             return 1
 
-        msg = "Deleted all sessions files"
+        msg = "Deleted all session files"
         emit(msg)
         log(msg, self.context.debug)
         return 0
 
 
-class DeleteSession(Operation):
+class ExistingSessionOperation(Operation):
+    prompt_label = "session > "
+
+    def handle_session(self, session_file: Path) -> int:
+        raise NotImplementedError
+
     def run(self) -> int:
         session_files = list_session_files(self.context.session_dir)
         if not session_files:
-            emit("kitty-zoxide-sessions: no session files to delete", stderr=True)
+            emit(
+                "kitty-zoxide-sessions: no saved sessions found (use --new to create one)",
+                stderr=True,
+            )
             return 1
 
         candidates = "\n".join(path.stem for path in session_files)
-        session_name, selection_status = select_item(
+        selection, selection_status = select_item(
             candidates,
-            "delete session > ",
+            self.prompt_label,
             ansi=self.context.ansi,
         )
         if selection_status != 0:
             return selection_status
 
+        session_name = strip_ansi(selection)
         if not session_name:
             emit("No session selected", stderr=True)
-            emit(self.context.parser.format_help(), stderr=True)
             return 1
 
         session_file = self.context.session_dir / f"{session_name}.kitty-session"
+        if not session_file.exists():
+            emit(
+                f"kitty-zoxide-sessions: session file not found: {session_file}",
+                stderr=True,
+            )
+            return 1
+
+        log(f"Selected existing session: {session_file}", self.context.debug)
+        return self.handle_session(session_file)
+
+
+class LaunchSession(ExistingSessionOperation):
+    prompt_label = "open session > "
+
+    def handle_session(self, session_file: Path) -> int:
+        return launch_kitty_session(session_file)
+
+
+class EditSession(ExistingSessionOperation):
+    prompt_label = "edit session > "
+
+    def handle_session(self, session_file: Path) -> int:
+        default_editor = "nvim"
+        editor = os.environ.get("EDITOR", default_editor)
+        editor_parts = shlex.split(editor) if editor else [default_editor]
+        editor_parts.append(str(session_file))
+        try:
+            result = subprocess.run(editor_parts)
+            return result.returncode
+        except FileNotFoundError:
+            emit(
+                f"kitty-zoxide-sessions: editor '{editor_parts[0]}' not found",
+                stderr=True,
+            )
+            return 1
+
+
+class DeleteSession(ExistingSessionOperation):
+    prompt_label = "delete session > "
+
+    def handle_session(self, session_file: Path) -> int:
         try:
             session_file.unlink()
         except OSError as exc:
@@ -222,72 +324,14 @@ class DeleteSession(Operation):
                 stderr=True,
             )
             return 1
-        emit(f"Deleted session: {session_name}")
+
+        emit(f"Deleted session: {session_file.stem}")
         log(f"Deleted session file: {session_file}", self.context.debug)
         return 0
 
 
-class SessionSelection(Operation):
-    def __init__(self, context: AppContext, *, editing: bool) -> None:
-        super().__init__(context)
-        self.editing = editing
-
-    def handle_session(self, _session_file: Path) -> int:
-        raise NotImplementedError
-
-    def session_data(
-        self,
-        session_path: str,
-        session_name: str,
-        template_path: Path | None,
-    ) -> str | int:
-        default_template = Path(__file__).with_name("default.kitty-session")
-
-        template = None
-        for candidate in [path for path in (template_path, default_template) if path]:
-            try:
-                template = candidate.read_text(encoding="utf-8")
-                break
-            except OSError as exc:
-                emit(
-                    f"kitty-zoxide-sessions: failed to read template file '{candidate}' ({exc})",
-                    stderr=True,
-                )
-
-        if template is None:
-            return 1
-
-        return template.replace("@@session-path@@", session_path).replace("@@session@@", session_name)
-
-
-    def ensure_session_file(
-        self,
-        session_dir: Path,
-        session_name: str,
-        session_path: str,
-        debug: bool,
-        template_path: Path | None,
-    ) -> Path | int:
-        session_file = session_dir / f"{session_name}.kitty-session"
-
-        print(session_file)
-        if session_file.exists():
-            return session_file
-
-        data = self.session_data(session_path, session_name, template_path)
-        if isinstance(data, int):
-            return data
-
-        try:
-            session_file.write_text(data, encoding="utf-8")
-        except OSError as exc:
-            emit(f"kitty-zoxide-sessions: failed to write session file ({exc})", stderr=True)
-            return 1
-
-        log(f"Creating session file: {session_file}", debug)
-        return session_file
-
-    def run_zoxide(self) -> str | None:
+class CreateSession(Operation):
+    def run_zoxide(self) -> list[str] | None:
         try:
             result = subprocess.run(
                 ["zoxide", "query", "-l"],
@@ -299,140 +343,116 @@ class SessionSelection(Operation):
             emit("kitty-zoxide-sessions: zoxide command not found", stderr=True)
             return None
         except subprocess.CalledProcessError as exc:
-            emit(f"kitty-zoxide-sessions: failed to query zoxide (exit code {exc.returncode})", stderr=True)
+            emit(
+                f"kitty-zoxide-sessions: failed to query zoxide (exit code {exc.returncode})",
+                stderr=True,
+            )
             return None
 
-        return result.stdout
+        return [line for line in result.stdout.splitlines() if line]
 
-    def label(self, label_text: str, ansi: bool) -> str:
-        return f"\x1b[1m{label_text}\x1b[0m" if ansi else label_text
+    def choose_template(self) -> tuple[Path | None, int]:
+        if self.context.template_path is not None:
+            return self.context.template_path, 0
+
+        templates = discover_templates(self.context.templates_dir)
+        if not templates:
+            emit(
+                f"kitty-zoxide-sessions: no templates found in '{self.context.templates_dir}'",
+                stderr=True,
+            )
+            return None, 1
+
+        candidates = "\n".join(f"{path.stem}\t{path}" for path in templates)
+        selection, status = select_item(
+            candidates,
+            "template > ",
+            ansi=self.context.ansi,
+            extra_args=[
+                "--delimiter=\t",
+                "--with-nth=1",
+                "--preview=cat {2}",
+                "--preview-window=right:55%",
+            ],
+        )
+        if status != 0:
+            return None, status
+
+        parts = strip_ansi(selection).split("\t", 1)
+        if len(parts) != 2 or not parts[1]:
+            emit("No template selected", stderr=True)
+            return None, 1
+
+        return Path(parts[1]), 0
 
     def run(self) -> int:
-        zoxide_output = self.run_zoxide()
-        if zoxide_output is None:
+        zoxide_paths = self.run_zoxide()
+        if zoxide_paths is None:
+            return 1
+        if not zoxide_paths:
+            emit("kitty-zoxide-sessions: no zoxide directories found", stderr=True)
             return 1
 
-        zoxide_paths = [path for path in zoxide_output.splitlines() if path]
-        zoxide_by_name: dict[str, str] = {}
-        for path in zoxide_paths:
-            zoxide_by_name.setdefault(Path(path).name, path)
+        selection, folder_status = select_item(
+            "\n".join(zoxide_paths),
+            "new session folder > ",
+            ansi=self.context.ansi,
+        )
+        if folder_status != 0:
+            return folder_status
+
+        session_path = strip_ansi(selection)
+        if not session_path:
+            emit("No folder selected", stderr=True)
+            return 1
+
+        chosen_template, template_status = self.choose_template()
+        if template_status != 0 or chosen_template is None:
+            return template_status
+
+        try:
+            raw_template = chosen_template.read_text(encoding="utf-8")
+        except OSError as exc:
+            emit(
+                f"kitty-zoxide-sessions: failed to read template '{chosen_template}' ({exc})",
+                stderr=True,
+            )
+            return 1
 
         try:
             self.context.session_dir.mkdir(parents=True, exist_ok=True)
         except OSError as exc:
-            emit(f"kitty-zoxide-sessions: failed to create session directory ({exc})", stderr=True)
-            return 1
-
-        session_files = list_session_files(self.context.session_dir)
-        session_names = {session_file.stem for session_file in session_files}
-        filtered_zoxide = [path for path in zoxide_paths if Path(path).name not in session_names]
-        entries: list[tuple[str, str, str]] = []
-        session_label = self.label("[session]", self.context.ansi)
-        path_label = self.label("[zoxide]", self.context.ansi)
-        for session_file in session_files:
-            entries.append(
-                (f"{session_label} {session_file.stem}", SESSION_ENTRY, str(session_file))
+            emit(
+                f"kitty-zoxide-sessions: failed to create session directory ({exc})",
+                stderr=True,
             )
-        for path in filtered_zoxide:
-            entries.append((f"{path_label} {path}", PATH_ENTRY, path))
-
-        candidates = "\n".join(label for label, _, _ in entries)
-        if not candidates:
-            emit("kitty-zoxide-sessions: no sessions found", stderr=True)
             return 1
 
-        selection, selection_status = select_item(candidates, "session > ", ansi=self.context.ansi)
-        if selection_status != 0:
-            return selection_status
-
-        if not selection:
-            emit("No session selected", stderr=True)
-            emit(self.context.parser.format_help(), stderr=True)
-            return 1
-
-        selection_plain = strip_ansi(selection)
-        entry = next(
-            (entry for entry in entries if strip_ansi(entry[0]) == selection_plain),
-            None,
+        session_name = Path(session_path).name
+        session_file = self.context.session_dir / f"{session_name}.kitty-session"
+        rendered = raw_template.replace("@@session-path@@", session_path).replace(
+            "@@session@@", session_name
         )
-        if entry is None:
-            emit("kitty-zoxide-sessions: selection could not be resolved", stderr=True)
-            return 1
 
-        _, entry_type, entry_value = entry
-        session_path_from_zoxide = None
-        if entry_type == SESSION_ENTRY:
-            resolved_session_file: Path | int = Path(entry_value)
-            session_name = resolved_session_file.stem
-            session_path_from_zoxide = zoxide_by_name.get(session_name)
-        else:
-            session_name = Path(entry_value).name
-            session_path_from_zoxide = entry_value
-            resolved_session_file = self.ensure_session_file(
-                self.context.session_dir,
-                session_name,
-                session_path_from_zoxide,
-                self.context.debug,
-                self.context.template_path,
+        try:
+            session_file.write_text(rendered, encoding="utf-8")
+        except OSError as exc:
+            emit(
+                f"kitty-zoxide-sessions: failed to write session file ({exc})",
+                stderr=True,
             )
+            return 1
 
         log(
-            f"Variables set: session={session_name} path={session_path_from_zoxide or 'n/a'}",
+            f"Created session '{session_file}' from template '{chosen_template}' for '{session_path}'",
             self.context.debug,
         )
-
-        if isinstance(resolved_session_file, int):
-            return resolved_session_file
-
-        log(
-            f"Opening:{resolved_session_file} editing={'yes' if self.editing else ''}",
-            self.context.debug,
-        )
-
-        return self.handle_session(resolved_session_file)
-
-
-class EditSession(SessionSelection):
-    def __init__(self, context: AppContext) -> None:
-        super().__init__(context, editing=True)
-
-    def launch_editor(self, session_file: Path) -> int:
-        default_editor = "nvim"
-        editor = os.environ.get("EDITOR", default_editor)
-        editor_parts = shlex.split(editor) if editor else [default_editor]
-        editor_parts.append(str(session_file))
-        try:
-            result = subprocess.run(editor_parts)
-            return result.returncode
-        except FileNotFoundError:
-            emit(f"kitty-zoxide-sessions: editor '{editor_parts[0]}' not found", stderr=True)
-            return 1
-
-
-    def handle_session(self, session_file: Path) -> int:
-        return self.launch_editor(session_file)
-
-
-class LaunchSession(SessionSelection):
-    def __init__(self, context: AppContext) -> None:
-        super().__init__(context, editing=False)
-
-
-    def handle_session(self, session_file: Path) -> int:
-        try:
-            result = subprocess.run(
-                ["kitten", "@", "action", "goto_session", str(session_file)],
-                check=False,
-            )
-        except FileNotFoundError:
-            emit("kitty-zoxide-sessions: kitten command not found", stderr=True)
-            return 1
-
-        return result.returncode
+        return launch_kitty_session(session_file)
 
 
 def main(argv: list[str]) -> int:
     session_dir = resolve_session_dir()
+    templates_dir = resolve_templates_dir()
     setup_logging(session_dir)
 
     parser = build_parser()
@@ -440,41 +460,36 @@ def main(argv: list[str]) -> int:
     if isinstance(parsed, int):
         return parsed
 
-    editing = parsed.edit
-    deleting = parsed.delete
-    delete_all = parsed.delete_all
-    debug = parsed.debug
-    auto_close = parsed.auto_close
-    ansi = parsed.ansi
+    mode_count = sum([parsed.new, parsed.edit, parsed.delete, parsed.delete_all])
+    if mode_count > 1:
+        emit(
+            "kitty-zoxide-sessions: --new, --edit, --delete, and --delete-all are mutually exclusive",
+            stderr=True,
+        )
+        return 1
+
+    if parsed.auto_close:
+        atexit.register(close_launcher_window, os.environ.get("KITTY_WINDOW_ID"))
+
     template_path = Path(parsed.template).expanduser() if parsed.template else None
-    launcher_window_id = os.environ.get("KITTY_WINDOW_ID")
-
-    if editing and (deleting or delete_all):
-        emit("kitty-zoxide-sessions: cannot use --edit with delete options", stderr=True)
-        return 1
-
-    if deleting and delete_all:
-        emit("kitty-zoxide-sessions: cannot use --delete with --delete-all", stderr=True)
-        return 1
-
-    if auto_close:
-        atexit.register(close_launcher_window, launcher_window_id)
-
     context = AppContext(
         session_dir=session_dir,
+        templates_dir=templates_dir,
         parser=parser,
-        debug=debug,
-        ansi=ansi,
+        debug=parsed.debug,
+        ansi=parsed.ansi,
         template_path=template_path,
-        launcher_window_id=launcher_window_id,
+        launcher_window_id=os.environ.get("KITTY_WINDOW_ID"),
     )
 
-    if delete_all:
-        op = DeleteAllSessions(context)
-    elif deleting:
+    if parsed.delete_all:
+        op: Operation = DeleteAllSessions(context)
+    elif parsed.delete:
         op = DeleteSession(context)
-    elif editing:
+    elif parsed.edit:
         op = EditSession(context)
+    elif parsed.new:
+        op = CreateSession(context)
     else:
         op = LaunchSession(context)
 
