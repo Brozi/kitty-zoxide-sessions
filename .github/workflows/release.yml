@@ -9,6 +9,8 @@ permissions:
   contents: write
 
 jobs:
+  run-ci:
+    uses: ./.github/workflows/tests.yml
   release:
     runs-on: ubuntu-latest
     steps:
