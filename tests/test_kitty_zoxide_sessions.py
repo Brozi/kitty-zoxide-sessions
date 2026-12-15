@@ -6,7 +6,6 @@ from types import SimpleNamespace
 
 import pytest
 
-
 MODULE_PATH = Path(__file__).resolve().parents[1] / "kitty-zoxide-sessions.py"
 
 
@@ -22,20 +21,16 @@ def module():
     return module
 
 
-class DummySelection:
-    def __init__(self, base):
-        self._base = base
-
-    def __getattr__(self, name):
-        return getattr(self._base, name)
-
-    def handle_session(self, _session_file):
-        return 0
-
-
-def build_context(module, session_dir, template_path=None, ansi=False):
+def build_context(
+    module,
+    session_dir,
+    templates_dir=None,
+    template_path=None,
+    ansi=False,
+):
     return module.AppContext(
         session_dir=session_dir,
+        templates_dir=templates_dir or (session_dir / "templates"),
         parser=module.build_parser(),
         debug=False,
         ansi=ansi,
@@ -73,12 +68,29 @@ def test_resolve_session_dir_uses_xdg_data_home(module, monkeypatch, tmp_path):
     assert module.resolve_session_dir() == tmp_path / "kitty-sessions"
 
 
+def test_resolve_templates_dir_uses_xdg_config_home(module, monkeypatch, tmp_path):
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
+    assert module.resolve_templates_dir() == tmp_path / "kitty" / "templates"
+
+
 def test_list_session_files_sorted(module, tmp_path):
     (tmp_path / "b.kitty-session").write_text("", encoding="utf-8")
     (tmp_path / "a.kitty-session").write_text("", encoding="utf-8")
     (tmp_path / "notes.txt").write_text("", encoding="utf-8")
     files = module.list_session_files(tmp_path)
     assert [path.name for path in files] == ["a.kitty-session", "b.kitty-session"]
+
+
+def test_discover_templates_finds_custom_and_default(module, tmp_path):
+    templates_dir = tmp_path / "templates"
+    templates_dir.mkdir()
+    custom = templates_dir / "python-dev.kitty-session"
+    custom.write_text("new_tab Code", encoding="utf-8")
+
+    templates = module.discover_templates(templates_dir)
+    stems = [t.stem for t in templates]
+    assert "python-dev" in stems
+    assert "default" in stems
 
 
 def test_strip_ansi(module):
@@ -126,125 +138,37 @@ def test_select_item_with_ansi_passes_flag(module, monkeypatch):
     assert "--ansi" in calls[0]
 
 
-def test_ensure_session_file_creates_file(module, tmp_path):
-    template_path = tmp_path / "template.kitty-session"
-    template_path.write_text("path=@@session-path@@ name=@@session@@", encoding="utf-8")
-    context = build_context(module, tmp_path, template_path=template_path)
-    selection = DummySelection(module.SessionSelection(context, editing=False))
-    session_file = selection.ensure_session_file(
-        tmp_path,
-        "proj",
-        "/path/to/proj",
-        False,
-        template_path,
-    )
-    assert isinstance(session_file, Path)
-    assert session_file.read_text(encoding="utf-8") == "path=/path/to/proj name=proj"
-
-
-def test_ensure_session_file_fallsback_to_default_template(module, tmp_path):
-    context = build_context(module, tmp_path)
-    selection = DummySelection(module.SessionSelection(context, editing=False))
-    session_file = selection.ensure_session_file(
-            tmp_path,
-            "proj",
-            "/path/to/proj",
-            False,
-            None,
-        )
- 
-    assert isinstance(session_file, Path)
-    session_file_contents = session_file.read_text(encoding="utf-8")
-    assert "new_tab proj" in session_file_contents
-    assert "cd /path/to/proj" in session_file_contents
-    assert "launch --title \"proj\"" in session_file_contents
-
-
-def test_session_selection_handles_session_entry(module, monkeypatch, tmp_path):
-    session_file = tmp_path / "demo.kitty-session"
-    session_file.write_text("data", encoding="utf-8")
-    context = build_context(module, tmp_path)
-
-    class CapturingSelection(module.SessionSelection):
-        def __init__(self, context):
-            super().__init__(context, editing=False)
-            self.calls = []
-
-        def handle_session(self, session_path):
-            self.calls.append(session_path)
-            return 0
-
-    selection = CapturingSelection(context)
-    monkeypatch.setattr(
-        module.SessionSelection,
-        "run_zoxide",
-        lambda _self: f"{tmp_path / 'demo'}\n{tmp_path / 'other'}\n",
-    )
-    session_label = "[session] demo"
-    monkeypatch.setattr(module, "select_item", lambda _c, _p, ansi: (session_label, 0))
-
-    assert selection.run() == 0
-    assert selection.calls == [session_file]
-
-
-def test_session_selection_uses_ansi_labels_when_enabled(module, monkeypatch, tmp_path):
-    session_file = tmp_path / "demo.kitty-session"
-    session_file.write_text("data", encoding="utf-8")
+def test_launch_session_lists_only_saved_sessions(module, monkeypatch, tmp_path):
+    (tmp_path / "b.kitty-session").write_text("data", encoding="utf-8")
+    target = tmp_path / "a.kitty-session"
+    target.write_text("data", encoding="utf-8")
     context = build_context(module, tmp_path, ansi=True)
 
-    class CapturingSelection(module.SessionSelection):
-        def __init__(self, context):
-            super().__init__(context, editing=False)
+    seen = {}
+    launched = []
 
-        def handle_session(self, _session_path):
-            return 0
-
-    selection = CapturingSelection(context)
-    monkeypatch.setattr(module.SessionSelection, "run_zoxide", lambda _self: "")
-
-    def fake_select_item(candidates, _prompt, ansi):
-        assert ansi is True
-        assert "\x1b[1m[session]\x1b[0m" in candidates
-        return "\x1b[1m[session]\x1b[0m demo", 0
+    def fake_select_item(candidates, prompt, *, ansi, extra_args=None):
+        seen["candidates"] = candidates
+        seen["prompt"] = prompt
+        seen["ansi"] = ansi
+        return "a", 0
 
     monkeypatch.setattr(module, "select_item", fake_select_item)
+    monkeypatch.setattr(
+        module, "launch_kitty_session", lambda path: launched.append(path) or 0
+    )
 
-    assert selection.run() == 0
-
-
-def test_session_selection_handles_zoxide_entry(module, monkeypatch, tmp_path):
-    template_path = tmp_path / "template.kitty-session"
-    template_path.write_text("path=@@session-path@@ name=@@session@@", encoding="utf-8")
-    context = build_context(module, tmp_path, template_path=template_path)
-
-    class CapturingSelection(module.SessionSelection):
-        def __init__(self, context):
-            super().__init__(context, editing=False)
-            self.calls = []
-
-        def handle_session(self, session_path):
-            self.calls.append(session_path)
-            return 0
-
-    selection = CapturingSelection(context)
-    zoxide_path = str(tmp_path / "proj")
-    monkeypatch.setattr(module.SessionSelection, "run_zoxide", lambda _self: f"{zoxide_path}\n")
-    zoxide_label = f"[zoxide] {zoxide_path}"
-    monkeypatch.setattr(module, "select_item", lambda _c, _p, ansi: (zoxide_label, 0))
-
-    assert selection.run() == 0
-    session_file = tmp_path / "proj.kitty-session"
-    assert selection.calls == [session_file]
-    assert session_file.read_text(encoding="utf-8") == "path=" + zoxide_path + " name=proj"
+    assert module.LaunchSession(context).run() == 0
+    assert seen["candidates"] == "a\nb"
+    assert seen["prompt"] == "open session > "
+    assert seen["ansi"] is True
+    assert launched == [target]
 
 
-def test_session_selection_no_entries(module, monkeypatch, tmp_path, capsys):
+def test_launch_session_no_saved_sessions(module, tmp_path, capsys):
     context = build_context(module, tmp_path)
-    selection = DummySelection(module.SessionSelection(context, editing=False))
-    monkeypatch.setattr(module.SessionSelection, "run_zoxide", lambda _self: "")
-
-    assert selection.run() == 1
-    assert "no sessions found" in capsys.readouterr().err
+    assert module.LaunchSession(context).run() == 1
+    assert "no saved sessions found" in capsys.readouterr().err
 
 
 def test_delete_session_deletes_file(module, monkeypatch, tmp_path):
@@ -252,13 +176,8 @@ def test_delete_session_deletes_file(module, monkeypatch, tmp_path):
     session_file.write_text("data", encoding="utf-8")
     context = build_context(module, tmp_path)
 
-    def fake_select_item(_candidates, _prompt, ansi):
-        return "demo", 0
-
-    monkeypatch.setattr(module, "select_item", fake_select_item)
-    op = module.DeleteSession(context)
-    result = op.run()
-    assert result == 0
+    monkeypatch.setattr(module, "select_item", lambda *_a, **_kw: ("demo", 0))
+    assert module.DeleteSession(context).run() == 0
     assert not session_file.exists()
 
 
@@ -269,15 +188,17 @@ def test_delete_all_sessions_cancel(module, monkeypatch, tmp_path):
     op = module.DeleteAllSessions(context)
 
     monkeypatch.setattr(op, "confirm_delete_all", lambda: False)
-    result = op.run()
-    assert result == 1
+    assert op.run() == 1
     assert session_file.exists()
 
 
-def test_edit_session_launch_editor_uses_env(module, monkeypatch, tmp_path):
+def test_edit_session_uses_env_editor(module, monkeypatch, tmp_path):
+    session_file = tmp_path / "demo.kitty-session"
+    session_file.write_text("data", encoding="utf-8")
     context = build_context(module, tmp_path)
-    op = module.EditSession(context)
     calls = []
+
+    monkeypatch.setattr(module, "select_item", lambda *_a, **_kw: ("demo", 0))
 
     def fake_run(args):
         calls.append(args)
@@ -285,45 +206,108 @@ def test_edit_session_launch_editor_uses_env(module, monkeypatch, tmp_path):
 
     monkeypatch.setattr(module.subprocess, "run", fake_run)
     monkeypatch.setenv("EDITOR", "vim -p")
-    session_file = tmp_path / "demo.kitty-session"
-    assert op.launch_editor(session_file) == 0
+
+    assert module.EditSession(context).run() == 0
     assert calls == [["vim", "-p", str(session_file)]]
 
 
-def test_edit_session_launch_editor_missing_binary(module, monkeypatch, tmp_path, capsys):
+def test_edit_session_missing_binary(module, monkeypatch, tmp_path, capsys):
+    session_file = tmp_path / "demo.kitty-session"
+    session_file.write_text("data", encoding="utf-8")
     context = build_context(module, tmp_path)
-    op = module.EditSession(context)
+
+    monkeypatch.setattr(module, "select_item", lambda *_a, **_kw: ("demo", 0))
 
     def fake_run(_args):
         raise FileNotFoundError
 
     monkeypatch.setattr(module.subprocess, "run", fake_run)
     monkeypatch.setenv("EDITOR", "missing-editor")
-    session_file = tmp_path / "demo.kitty-session"
-    assert op.launch_editor(session_file) == 1
+
+    assert module.EditSession(context).run() == 1
     assert "editor 'missing-editor' not found" in capsys.readouterr().err
 
 
-def test_launch_session_missing_kitten(module, monkeypatch, tmp_path, capsys):
-    context = build_context(module, tmp_path)
-    op = module.LaunchSession(context)
-
+def test_launch_kitty_session_missing_kitten(module, monkeypatch, tmp_path, capsys):
     def fake_run(*_args, **_kwargs):
         raise FileNotFoundError
 
     monkeypatch.setattr(module.subprocess, "run", fake_run)
     session_file = tmp_path / "demo.kitty-session"
-    assert op.handle_session(session_file) == 1
+    assert module.launch_kitty_session(session_file) == 1
     assert "kitten command not found" in capsys.readouterr().err
 
 
-def test_run_zoxide_missing_binary(module, monkeypatch, capsys):
-    context = build_context(module, Path("/tmp"))
-    selection = DummySelection(module.SessionSelection(context, editing=False))
+def test_create_session_prompts_folder_and_template(module, monkeypatch, tmp_path):
+    templates_dir = tmp_path / "templates"
+    templates_dir.mkdir()
+    custom_tpl = templates_dir / "fullstack.kitty-session"
+    custom_tpl.write_text("path=@@session-path@@ name=@@session@@", encoding="utf-8")
+
+    context = build_context(module, tmp_path, templates_dir=templates_dir)
+    zoxide_path = str(tmp_path / "smart-grid")
+    monkeypatch.setattr(module.CreateSession, "run_zoxide", lambda _self: [zoxide_path])
+
+    prompts = []
+    launched = []
+
+    def fake_select_item(candidates, prompt, *, ansi, extra_args=None):
+        prompts.append(prompt)
+        if prompt == "new session folder > ":
+            assert candidates == zoxide_path
+            return zoxide_path, 0
+        assert prompt == "template > "
+        assert f"fullstack\t{custom_tpl}" in candidates
+        return f"fullstack\t{custom_tpl}", 0
+
+    monkeypatch.setattr(module, "select_item", fake_select_item)
+    monkeypatch.setattr(
+        module, "launch_kitty_session", lambda path: launched.append(path) or 0
+    )
+
+    assert module.CreateSession(context).run() == 0
+    created_file = tmp_path / "smart-grid.kitty-session"
+    assert (
+        created_file.read_text(encoding="utf-8")
+        == f"path={zoxide_path} name=smart-grid"
+    )
+    assert prompts == ["new session folder > ", "template > "]
+    assert launched == [created_file]
+
+
+def test_create_session_explicit_template_skips_picker(module, monkeypatch, tmp_path):
+    explicit_tpl = tmp_path / "explicit.kitty-session"
+    explicit_tpl.write_text("cd @@session-path@@", encoding="utf-8")
+
+    context = build_context(module, tmp_path, template_path=explicit_tpl)
+    zoxide_path = str(tmp_path / "proj")
+    monkeypatch.setattr(module.CreateSession, "run_zoxide", lambda _self: [zoxide_path])
+
+    def fake_select_item(_candidates, prompt, *, ansi, extra_args=None):
+        assert prompt == "new session folder > "
+        return zoxide_path, 0
+
+    monkeypatch.setattr(module, "select_item", fake_select_item)
+    monkeypatch.setattr(module, "launch_kitty_session", lambda _path: 0)
+
+    assert module.CreateSession(context).run() == 0
+    assert (tmp_path / "proj.kitty-session").read_text(
+        encoding="utf-8"
+    ) == f"cd {zoxide_path}"
+
+
+def test_run_zoxide_missing_binary(module, monkeypatch, tmp_path, capsys):
+    context = build_context(module, tmp_path)
+    op = module.CreateSession(context)
 
     def fake_run(*_args, **_kwargs):
         raise FileNotFoundError
 
     monkeypatch.setattr(module.subprocess, "run", fake_run)
-    assert selection.run_zoxide() is None
+    assert op.run_zoxide() is None
     assert "zoxide command not found" in capsys.readouterr().err
+
+
+def test_main_rejects_mutually_exclusive_flags(module, capsys):
+    assert module.main(["prog", "--new", "--edit"]) == 1
+    assert "mutually exclusive" in capsys.readouterr().err
